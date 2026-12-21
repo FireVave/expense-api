@@ -1,9 +1,16 @@
+import os
 import sqlite3
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+from pymongo import MongoClient
+
+load_dotenv()
 
 app = FastAPI()
 
+# --- SQLite setup (structured expenses) ---
 DB_NAME = "expenses.db"
 
 
@@ -29,11 +36,25 @@ def init_db() -> None:
 
 init_db()
 
+# --- MongoDB setup (flexible receipts / notes) ---
+MONGODB_URI = os.getenv("MONGODB_URI")
+if not MONGODB_URI:
+    raise RuntimeError("MONGODB_URI is not set. Check your .env file.")
 
-class ExpenseCreate(BaseModel):  # Data Bouncer (Pydantic)
+mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+mongo_db = mongo_client["expense_tracker"]
+receipts_collection = mongo_db["receipts"]
+
+
+class ExpenseCreate(BaseModel):
     item: str
     amount: float
     category: str
+
+
+class ReceiptCreate(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    expense_id: int
 
 
 @app.get("/expenses")
@@ -94,3 +115,28 @@ def delete_expense(expense_id: int):
     if deleted_count == 0:
         raise HTTPException(status_code=404, detail="Expense not found")
     return {"message": f"Expense {expense_id} deleted"}
+
+
+@app.post("/receipts", status_code=201)
+def add_receipt(receipt: ReceiptCreate):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT id FROM expenses WHERE id = ?",
+        (receipt.expense_id,),
+    ).fetchone()
+    conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Expense not found")
+
+    doc = receipt.model_dump()
+    result = receipts_collection.insert_one(doc)
+    doc["_id"] = str(result.inserted_id)
+    return doc
+
+
+@app.get("/receipts/{expense_id}")
+def get_receipts(expense_id: int):
+    docs = list(receipts_collection.find({"expense_id": expense_id}))
+    for doc in docs:
+        doc["_id"] = str(doc["_id"])
+    return docs
